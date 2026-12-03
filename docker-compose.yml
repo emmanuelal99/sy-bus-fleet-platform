@@ -6,4 +6,32 @@ services:
     # -sharedDb: one database, whatever region or keys the clients use
     command: "-jar DynamoDBLocal.jar -sharedDb -inMemory"
     ports:
-      - "8001:8000"
+      - "8001:8000" # 8001 on your Mac, 8000 inside Docker
+
+  collector:
+    build: ./services/collector
+    container_name: collector
+    env_file: .env # only the collector gets the BODS API key
+    environment:
+      DYNAMODB_ENDPOINT: http://dynamodb:8000
+    depends_on:
+      - dynamodb
+    read_only: true # same as Fargate: nothing can be written to the container
+    restart: unless-stopped # if DynamoDB isn't ready yet, try again
+
+  api:
+    build: ./services/api
+    container_name: fleet-api
+    environment: # no env_file: the API never sees the BODS key
+      TABLE_NAME: bus_positions
+      AWS_REGION: eu-west-2
+      DYNAMODB_ENDPOINT: http://dynamodb:8000
+      APP_VERSION: local
+    ports:
+      - "8080:8080"
+    depends_on:
+      - dynamodb
+    read_only: true
+    tmpfs:
+      - /tmp
+    restart: unless-stopped
