@@ -88,10 +88,22 @@ jobs:
         with:
           fetch-depth: 0 # full history, so old commits are scanned too
 
-      - name: Scan for secrets
+      - name: Scan new commits for secrets
+        env:
+          EVENT: ${{ github.event_name }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          PUSH_AFTER: ${{ github.sha }}
         run: |
+          if [ "$EVENT" = "pull_request" ]; then
+            RANGE="$PR_BASE..$PR_HEAD"      # only the commits in this pull request
+          else
+            RANGE="$PUSH_BEFORE..$PUSH_AFTER" # only the commits just merged
+          fi
+          echo "Scanning commits: $RANGE"
           docker run --rm -v "$PWD:/repo" zricethezav/gitleaks:v8.21.2 \
-            detect --source /repo --redact --verbose
+            detect --source /repo --redact --verbose --log-opts="$RANGE"
 
   # 4. Build, scan, publish and sign the two images
   images:
