@@ -1,0 +1,192 @@
+# CI pipeline: runs on every pull request to main and every push to main.
+# Pull requests: test, scan and build (nothing is published).
+# Push to main (after a merge): also publish, sign and attach an SBOM to each image.
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+# Supply-chain safety: pin third-party actions to a full commit SHA, not a tag.
+# a commit SHA cannot. Dependabot keeps the pinned SHAs up to date.
+
+# Least privilege: every job can only read the code unless it asks for more.
+permissions:
+  contents: read
+
+# If you push again while a run is in progress, cancel the old run.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # 1. Code quality and tests
+  quality:
+    name: Lint and test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12" 
+          cache: pip
+
+      - name: Install dependencies
+        run: |
+          pip install ruff
+          pip install -r services/collector/requirements.txt \
+                      -r services/api/requirements.txt \
+                      -r requirements-dev.txt
+
+      - name: Ruff (lint)
+        run: ruff check .
+
+      - name: Ruff (format)
+        run: ruff format --check .
+
+      - name: Pytest
+        run: pytest -v
+
+  # 2. Python security scan (SAST)
+  bandit:
+    name: Bandit
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      security-events: write # to upload results to the Security tab
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Bandit
+        run: pip install "bandit[sarif]"
+
+      - name: Bandit report for the Security tab
+        run: bandit -r services -f sarif -o bandit.sarif --exit-zero
+
+      - name: Upload Bandit results
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: bandit.sarif
+          category: bandit
+
+      - name: Fail on medium or high issues
+        run: bandit -r services -ll
+
+  # 3. Secret scan of the whole history
+  gitleaks:
+    name: Gitleaks
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # full history, so old commits are scanned too
+
+      - name: Scan for secrets
+        run: |
+          docker run --rm -v "$PWD:/repo" zricethezav/gitleaks:v8.21.2 \
+            detect --source /repo --redact --verbose
+
+  # 4. Build, scan, publish and sign the two images
+  images:
+    name: Image (${{ matrix.service }})
+    needs: [quality, bandit, gitleaks] # only build code that passed the checks
+    runs-on: ubuntu-24.04-arm # native ARM runner: matches Fargate Graviton
+    strategy:
+      fail-fast: false
+      matrix:
+        service: [collector, api]
+    permissions:
+      contents: read
+      security-events: write # Trivy results to the Security tab
+      packages: write # push to GitHub Container Registry (main only)
+      id-token: write # keyless cosign signing (main only)
+    env:
+      IMAGE: ghcr.io/${{ github.repository }}/${{ matrix.service }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Build image (arm64)
+        uses: docker/build-push-action@v6
+        with:
+          context: services/${{ matrix.service }}
+          platforms: linux/arm64
+          load: true # keep it locally so Trivy can scan it
+          tags: ${{ env.IMAGE }}:${{ github.sha }}
+
+      - name: Trivy report for the Security tab
+        uses: aquasecurity/trivy-action@a9c7b0f06e461e9d4b4d1711f154ee024b8d7ab8 # v0.36.0
+        with:
+          image-ref: ${{ env.IMAGE }}:${{ github.sha }}
+          format: sarif
+          output: trivy.sarif
+          ignore-unfixed: true
+          severity: CRITICAL,HIGH
+
+      - name: Upload Trivy results
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: trivy.sarif
+          category: trivy-${{ matrix.service }}
+
+      - name: Fail on fixable critical or high vulnerabilities
+        uses: aquasecurity/trivy-action@a9c7b0f06e461e9d4b4d1711f154ee024b8d7ab8 # v0.36.0
+        with:
+          image-ref: ${{ env.IMAGE }}:${{ github.sha }}
+          format: table
+          exit-code: "1"
+          ignore-unfixed: true
+          severity: CRITICAL,HIGH
+
+      # ---- Everything below runs only after a merge to main ----
+
+      - name: Log in to GitHub Container Registry
+        if: github.event_name == 'push'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Push image
+        if: github.event_name == 'push'
+        id: push
+        uses: docker/build-push-action@v6
+        with:
+          context: services/${{ matrix.service }}
+          platforms: linux/arm64
+          push: true
+          tags: |
+            ${{ env.IMAGE }}:${{ github.sha }}
+            ${{ env.IMAGE }}:main
+
+      - name: Install cosign
+        if: github.event_name == 'push'
+        uses: sigstore/cosign-installer@v3
+
+      - name: Sign image (keyless)
+        if: github.event_name == 'push'
+        run: cosign sign --yes "${IMAGE}@${{ steps.push.outputs.digest }}"
+
+      - name: Generate SBOM
+        if: github.event_name == 'push'
+        uses: anchore/sbom-action@v0
+        with:
+          image: ${{ env.IMAGE }}@${{ steps.push.outputs.digest }}
+          format: spdx-json
+          output-file: sbom-${{ matrix.service }}.spdx.json
+
+      - name: Attach SBOM to the image (signed attestation)
+        if: github.event_name == 'push'
+        run: |
+          cosign attest --yes --type spdxjson \
+            --predicate sbom-${{ matrix.service }}.spdx.json \
+            "${IMAGE}@${{ steps.push.outputs.digest }}"
