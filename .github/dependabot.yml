@@ -1,0 +1,23 @@
+# Dependabot opens pull requests when something we depend on has an update,
+# including security fixes. Each one goes through CI like any other change.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+
+  - package-ecosystem: pip
+    directories:
+      - /services/collector
+      - /services/api
+      - /
+    schedule:
+      interval: weekly
+
+  - package-ecosystem: docker
+    directories:
+      - /services/collector
+      - /services/api
+    schedule:
+      interval: weekly
