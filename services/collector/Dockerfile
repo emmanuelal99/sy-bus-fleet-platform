@@ -7,6 +7,11 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /srv
 
+# Apply Debian security fixes that are newer than the base image.
+RUN apt-get update \
+    && apt-get upgrade -y --no-install-recommends \
+    && rm -rf /var/lib/apt/lists/*
+
 # A normal user with no admin rights. The app never runs as root.
 RUN useradd --create-home --uid 10001 app
 
