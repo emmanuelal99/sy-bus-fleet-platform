@@ -1,0 +1,9 @@
+services:
+  dynamodb:
+    image: amazon/dynamodb-local:latest
+    container_name: dynamodb-local
+    # -inMemory: data is wiped when the container stops (clean start every time)
+    # -sharedDb: one database, whatever region or keys the clients use
+    command: "-jar DynamoDBLocal.jar -sharedDb -inMemory"
+    ports:
+      - "8001:8000"
