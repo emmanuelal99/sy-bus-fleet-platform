@@ -1,0 +1,3 @@
+# Ruff settings for the whole repo
+target-version = "py312"   # match the Python version in the containers
+src = ["services/collector", "services/api", "scripts", "tests"]  # our own code
