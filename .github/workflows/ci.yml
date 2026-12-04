@@ -202,3 +202,34 @@ jobs:
           cosign attest --yes --type spdxjson \
             --predicate sbom-${{ matrix.service }}.spdx.json \
             "${IMAGE}@${{ steps.push.outputs.digest }}"
+
+  # 5. Terraform security scan
+  checkov:
+    name: Checkov
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      security-events: write # results to the Security tab
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Checkov (pinned version)
+        run: pip install checkov==3.4.14
+
+      - name: Checkov report for the Security tab
+        run: |
+          checkov -d infra/terraform --framework terraform \
+            --output sarif --output-file-path . --soft-fail
+
+      - name: Upload Checkov results
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: results_sarif.sarif
+          category: checkov
+
+      - name: Fail on any failed check
+        run: checkov -d infra/terraform --framework terraform --compact
