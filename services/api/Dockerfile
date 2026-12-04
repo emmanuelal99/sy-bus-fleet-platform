@@ -1,5 +1,5 @@
 # Small official Python image: fewer packages, fewer vulnerabilities for Trivy to find.
-FROM python:3.12-slim
+FROM python:3.15-slim
 
 # Don't write .pyc files (the filesystem is read-only) and print logs straight away.
 ENV PYTHONDONTWRITEBYTECODE=1 \
