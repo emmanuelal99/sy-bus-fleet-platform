@@ -228,3 +228,10 @@ __marimo__/
 .terraform/
 .terraform.lock.hcl.bak
 .DS_Store
+# Terraform
+.terraform/
+*.tfvars
+!*.tfvars.example
+tfplan
+*.tfplan
+crash.log
