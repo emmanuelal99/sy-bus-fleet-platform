@@ -39,7 +39,7 @@ data "aws_iam_policy_document" "plan_trust" {
     condition {
       test     = "StringEquals"
       variable = "${local.oidc_host}:sub"
-      values   = ["repo:${var.github_repository}:pull_request"] # only pull requests in this repo
+      values   = ["${var.github_oidc_subject_prefix}:pull_request"] # only pull requests in this repo
     }
   }
 }
@@ -180,7 +180,7 @@ data "aws_iam_policy_document" "apply_trust" {
     condition {
       test     = "StringEquals"
       variable = "${local.oidc_host}:sub"
-      values   = ["repo:${var.github_repository}:environment:infra"]
+      values   = ["${var.github_oidc_subject_prefix}:environment:infra"]
     }
   }
 }

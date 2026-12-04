@@ -36,3 +36,9 @@ variable "create_oidc_provider" {
   type        = bool
   default     = true
 }
+
+variable "github_oidc_subject_prefix" {
+  description = "GitHub OIDC sub prefix. This repo uses immutable subjects (owner@id/repo@id), which cannot be reused if the repo is renamed or deleted."
+  type        = string
+  default     = "repo:emmanuelal99@196482775/sy-bus-fleet-platform@1479856348"
+}
