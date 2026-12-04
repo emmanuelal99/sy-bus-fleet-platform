@@ -17,7 +17,9 @@ RUN useradd --create-home --uid 10001 app
 
 # Install dependencies first, so Docker can reuse this layer when only code changes.
 COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
+RUN pip install --no-cache-dir -r requirements.txt \
+    && pip uninstall -y pip \
+    && rm -rf /usr/local/lib/python3*/ensurepip
 
 # Copy only the app code.
 COPY fleet_api ./fleet_api
