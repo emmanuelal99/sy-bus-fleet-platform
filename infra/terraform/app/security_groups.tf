@@ -4,12 +4,14 @@
 # AWS's list of CloudFront addresses that connect to origins.
 # Why: the load balancer will only accept traffic from CloudFront (Phase 5),
 # so nobody can skip the WAF by calling the load balancer directly.
+# Phase 4 testing: add a temporary rule for your own IP from the terminal
+# (see the Phase 4 guide), never in this file, so your home IP is not
+# written into a public repo or the public Actions logs.
 data "aws_ec2_managed_prefix_list" "cloudfront" {
   name = "com.amazonaws.global.cloudfront.origin-facing"
 }
 
 resource "aws_security_group" "alb" {
-  #checkov:skip=CKV2_AWS_5:Attached to the load balancer and ECS services in Phase 4. Remove this skip then.
   name        = "${local.name}-alb"
   description = "Load balancer: HTTP from CloudFront only"
   vpc_id      = aws_vpc.main.id
@@ -36,7 +38,6 @@ resource "aws_vpc_security_group_egress_rule" "alb_to_api" {
 }
 
 resource "aws_security_group" "api" {
-  #checkov:skip=CKV2_AWS_5:Attached to the load balancer and ECS services in Phase 4. Remove this skip then.
   name        = "${local.name}-api"
   description = "Fleet API tasks: traffic from the load balancer only"
   vpc_id      = aws_vpc.main.id
@@ -62,7 +63,6 @@ resource "aws_vpc_security_group_egress_rule" "api_https_out" {
 }
 
 resource "aws_security_group" "collector" {
-  #checkov:skip=CKV2_AWS_5:Attached to the load balancer and ECS services in Phase 4. Remove this skip then.
   name        = "${local.name}-collector"
   description = "Collector tasks: no inbound traffic at all"
   vpc_id      = aws_vpc.main.id

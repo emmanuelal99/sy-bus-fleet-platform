@@ -1,0 +1,166 @@
+# Deploy pipeline: roll out each new version to ECS Fargate.
+#
+# Runs after the CI workflow finishes successfully for a push to main, so only
+# code that passed tests, Bandit, Gitleaks and Trivy, and was signed, is
+# deployed. For each service it:
+#   1. checks the image's cosign signature came from this repo's CI on main
+#   2. copies that exact image (same digest) from GHCR to ECR
+#   3. registers a new task definition revision pointing at the digest
+#   4. updates the ECS service and waits
+#   5. fails if ECS rolled the deployment back
+name: Deploy
+
+on:
+  workflow_run:
+    workflows: ["CI"]
+    types: [completed]
+    branches: [main]
+  # Manual redeploy of a commit that CI already built and signed on main.
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: "Full 40-character commit SHA on main to deploy"
+        required: true
+
+permissions:
+  contents: read
+
+# One deployment at a time, and never cancel one halfway through.
+concurrency:
+  group: deploy-production
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: Deploy (${{ matrix.service }})
+    # Only after a successful CI run for a push to main (never for a pull request).
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.event == 'push')
+    runs-on: ubuntu-latest
+    environment: production # the deploy role only trusts this environment
+    strategy:
+      fail-fast: false # one service failing must not stop the other
+      matrix:
+        service: [collector, api]
+    permissions:
+      contents: read
+      id-token: write # OIDC login to AWS, and nothing else
+      packages: read # pull the image from GHCR
+    env:
+      SHA: ${{ github.event.workflow_run.head_sha || inputs.sha }}
+      SERVICE: ${{ matrix.service }}
+      GHCR_IMAGE: ghcr.io/${{ github.repository }}/${{ matrix.service }}
+      CLUSTER: bus-fleet
+      ECS_SERVICE: bus-fleet-${{ matrix.service }}
+      FAMILY: bus-fleet-${{ matrix.service }}
+      AWS_REGION: eu-west-2
+      # The only identity allowed to have signed the image: CI on main.
+      SIGNER: https://github.com/${{ github.repository }}/.github/workflows/ci.yml@refs/heads/main
+    steps:
+      - name: Check the commit SHA
+        run: |
+          if ! [[ "$SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Not a full 40-character commit SHA: $SHA"
+            exit 1
+          fi
+          echo "Deploying $SERVICE at commit $SHA"
+
+      - name: Install cosign
+        uses: sigstore/cosign-installer@7e8b541eb2e61bf99390e1afd4be13a184e9ebc5 # v3.10.1
+
+      - name: Install crane
+        uses: imjasonh/setup-crane@feee3b6bb0d4c68370f256a4502498c9227e5c6b # v0.7
+
+      - name: Log in to GHCR (read only)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: echo "$GH_TOKEN" | crane auth login ghcr.io -u "${{ github.actor }}" --password-stdin
+
+      - name: Find the image digest
+        run: |
+          DIGEST=$(crane digest "$GHCR_IMAGE:$SHA")
+          echo "DIGEST=$DIGEST" >> "$GITHUB_ENV"
+          echo "Image: $GHCR_IMAGE@$DIGEST"
+
+      - name: Verify the signature (only images signed by CI on main)
+        run: |
+          cosign verify "$GHCR_IMAGE@$DIGEST" \
+            --certificate-identity "$SIGNER" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+            > /dev/null
+          echo "Signature OK: signed by $SIGNER"
+
+      - name: Log in to AWS (deploy role)
+        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+        with:
+          role-to-assume: ${{ vars.DEPLOY_ROLE_ARN }}
+          aws-region: eu-west-2
+
+      - name: Copy the image to ECR (same digest)
+        run: |
+          ACCOUNT=$(aws sts get-caller-identity --query Account --output text)
+          REGISTRY="$ACCOUNT.dkr.ecr.$AWS_REGION.amazonaws.com"
+          ECR_REPO="$REGISTRY/bus-fleet/$SERVICE"
+          echo "ECR_REPO=$ECR_REPO" >> "$GITHUB_ENV"
+          aws ecr get-login-password | crane auth login "$REGISTRY" -u AWS --password-stdin
+
+          # ECR tags are immutable, so a re-run must not push the same tag again.
+          if aws ecr describe-images --repository-name "bus-fleet/$SERVICE" \
+               --image-ids imageTag="$SHA" > /dev/null 2>&1; then
+            echo "Already in ECR: $ECR_REPO:$SHA"
+          else
+            crane copy "$GHCR_IMAGE@$DIGEST" "$ECR_REPO:$SHA"
+          fi
+
+          # Prove ECR holds exactly the image that was signed.
+          ECR_DIGEST=$(crane digest "$ECR_REPO:$SHA")
+          if [ "$ECR_DIGEST" != "$DIGEST" ]; then
+            echo "::error::Digest changed during copy ($DIGEST -> $ECR_DIGEST)"
+            exit 1
+          fi
+
+      - name: Register a new task definition revision
+        run: |
+          # Start from the latest revision (which includes any Terraform changes),
+          # point it at the image digest, and set APP_VERSION for /version.
+          aws ecs describe-task-definition --task-definition "$FAMILY" --include TAGS > current.json
+          jq --arg img "$ECR_REPO@$DIGEST" --arg ver "$SHA" '
+            .taskDefinition + {tags: (.tags // [])}
+            | .containerDefinitions |= map(
+                .image = $img
+                | .environment = ([.environment[]? | select(.name != "APP_VERSION")]
+                                  + [{name: "APP_VERSION", value: $ver}]))
+            | del(.taskDefinitionArn, .revision, .status, .requiresAttributes,
+                  .compatibilities, .registeredAt, .registeredBy, .deregisteredAt)
+          ' current.json > new.json
+          NEW_TD=$(aws ecs register-task-definition --cli-input-json file://new.json \
+                     --query taskDefinition.taskDefinitionArn --output text)
+          echo "NEW_TD=$NEW_TD" >> "$GITHUB_ENV"
+          echo "Registered $NEW_TD"
+
+      - name: Roll out and wait
+        run: |
+          aws ecs update-service --cluster "$CLUSTER" --service "$ECS_SERVICE" \
+            --task-definition "$NEW_TD" > /dev/null
+
+          # Check every 15 seconds for up to 20 minutes.
+          for i in $(seq 1 80); do
+            read -r PRIMARY_TD STATE < <(aws ecs describe-services \
+              --cluster "$CLUSTER" --services "$ECS_SERVICE" \
+              --query "services[0].deployments[?status=='PRIMARY'] | [0].[taskDefinition, rolloutState]" \
+              --output text)
+
+            if [ "$PRIMARY_TD" != "$NEW_TD" ]; then
+              echo "::error::ECS rolled back to $PRIMARY_TD. The new version was not healthy."
+              exit 1
+            fi
+            case "$STATE" in
+              COMPLETED) echo "Deployed $SERVICE at $SHA"; exit 0 ;;
+              FAILED)    echo "::error::Deployment failed and is rolling back."; exit 1 ;;
+              *)         echo "[$i] $STATE ..."; sleep 15 ;;
+            esac
+          done
+          echo "::error::Timed out waiting for the deployment"
+          exit 1
