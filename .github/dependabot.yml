@@ -2,10 +2,15 @@
 # including security fixes. Each one goes through CI like any other change.
 version: 2
 updates:
+  # GitHub Actions: updates the pinned SHAs (and the version comments).
+  # Grouped into one weekly pull request instead of one per action.
   - package-ecosystem: github-actions
     directory: /
     schedule:
       interval: weekly
+    groups:
+      github-actions:
+        patterns: ["*"]
 
   - package-ecosystem: pip
     directories:
@@ -15,9 +20,23 @@ updates:
     schedule:
       interval: weekly
 
+  # Base images: keep Python on 3.12 (what the code, tests and Ruff target).
+  # Patch and security updates of 3.12 still come through; moving to 3.13+
+  # is a deliberate upgrade done in its own pull request.
   - package-ecosystem: docker
     directories:
       - /services/collector
       - /services/api
+    schedule:
+      interval: weekly
+    ignore:
+      - dependency-name: "python"
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
+
+  # Terraform provider versions (the AWS provider) for both layers.
+  - package-ecosystem: terraform
+    directories:
+      - /infra/terraform/app
+      - /infra/terraform/bootstrap
     schedule:
       interval: weekly

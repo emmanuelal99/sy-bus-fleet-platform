@@ -9,8 +9,9 @@ on:
   push:
     branches: [main]
 
-# Supply-chain safety: pin third-party actions to a full commit SHA, not a tag.
-# a commit SHA cannot. Dependabot keeps the pinned SHAs up to date.
+# Supply-chain safety: every third-party action is pinned to a full commit SHA,
+# with the release it came from in a comment. A tag can be moved to point at
+# different code; a commit SHA cannot. Dependabot keeps the SHAs up to date.
 
 # Least privilege: every job can only read the code unless it asks for more.
 permissions:
@@ -27,11 +28,13 @@ jobs:
     name: Lint and test
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          python-version: "3.12" 
+          persist-credentials: false # no job pushes to Git, so don't keep the token
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
           cache: pip
 
       - name: Install dependencies
@@ -58,9 +61,11 @@ jobs:
       contents: read
       security-events: write # to upload results to the Security tab
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
 
@@ -71,7 +76,7 @@ jobs:
         run: bandit -r services -f sarif -o bandit.sarif --exit-zero
 
       - name: Upload Bandit results
-        uses: github/codeql-action/upload-sarif@v3
+        uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
         with:
           sarif_file: bandit.sarif
           category: bandit
@@ -79,14 +84,15 @@ jobs:
       - name: Fail on medium or high issues
         run: bandit -r services -ll
 
-  # 3. Secret scan of the whole history
+  # 3. Secret scan of the new commits
   gitleaks:
     name: Gitleaks
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: 0 # full history, so old commits are scanned too
+          fetch-depth: 0 # full history, so the commit range can be found
+          persist-credentials: false
 
       - name: Scan new commits for secrets
         env:
@@ -122,12 +128,14 @@ jobs:
     env:
       IMAGE: ghcr.io/${{ github.repository }}/${{ matrix.service }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
-      - uses: docker/setup-buildx-action@v3
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
       - name: Build image (arm64)
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: services/${{ matrix.service }}
           platforms: linux/arm64
@@ -135,7 +143,7 @@ jobs:
           tags: ${{ env.IMAGE }}:${{ github.sha }}
 
       - name: Trivy report for the Security tab
-        uses: aquasecurity/trivy-action@a9c7b0f06e461e9d4b4d1711f154ee024b8d7ab8 # v0.36.0
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           image-ref: ${{ env.IMAGE }}:${{ github.sha }}
           format: sarif
@@ -144,13 +152,13 @@ jobs:
           severity: CRITICAL,HIGH
 
       - name: Upload Trivy results
-        uses: github/codeql-action/upload-sarif@v3
+        uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
         with:
           sarif_file: trivy.sarif
           category: trivy-${{ matrix.service }}
 
       - name: Fail on fixable critical or high vulnerabilities
-        uses: aquasecurity/trivy-action@a9c7b0f06e461e9d4b4d1711f154ee024b8d7ab8 # v0.36.0
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           image-ref: ${{ env.IMAGE }}:${{ github.sha }}
           format: table
@@ -162,7 +170,7 @@ jobs:
 
       - name: Log in to GitHub Container Registry
         if: github.event_name == 'push'
-        uses: docker/login-action@v3
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -171,7 +179,7 @@ jobs:
       - name: Push image
         if: github.event_name == 'push'
         id: push
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: services/${{ matrix.service }}
           platforms: linux/arm64
@@ -180,17 +188,21 @@ jobs:
             ${{ env.IMAGE }}:${{ github.sha }}
             ${{ env.IMAGE }}:main
 
+      # cosign-installer v3 installs cosign v2, the same version the deploy
+      # workflow uses to verify signatures. Move both together.
       - name: Install cosign
         if: github.event_name == 'push'
-        uses: sigstore/cosign-installer@v3
+        uses: sigstore/cosign-installer@7e8b541eb2e61bf99390e1afd4be13a184e9ebc5 # v3.10.1
 
       - name: Sign image (keyless)
         if: github.event_name == 'push'
-        run: cosign sign --yes "${IMAGE}@${{ steps.push.outputs.digest }}"
+        env:
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: cosign sign --yes "${IMAGE}@${DIGEST}"
 
       - name: Generate SBOM
         if: github.event_name == 'push'
-        uses: anchore/sbom-action@v0
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
         with:
           image: ${{ env.IMAGE }}@${{ steps.push.outputs.digest }}
           format: spdx-json
@@ -198,10 +210,13 @@ jobs:
 
       - name: Attach SBOM to the image (signed attestation)
         if: github.event_name == 'push'
+        env:
+          DIGEST: ${{ steps.push.outputs.digest }}
+          SBOM: sbom-${{ matrix.service }}.spdx.json
         run: |
           cosign attest --yes --type spdxjson \
-            --predicate sbom-${{ matrix.service }}.spdx.json \
-            "${IMAGE}@${{ steps.push.outputs.digest }}"
+            --predicate "$SBOM" \
+            "${IMAGE}@${DIGEST}"
 
   # 5. Terraform security scan
   checkov:
@@ -211,9 +226,11 @@ jobs:
       contents: read
       security-events: write # results to the Security tab
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
 
@@ -226,7 +243,7 @@ jobs:
             --output sarif --output-file-path . --soft-fail
 
       - name: Upload Checkov results
-        uses: github/codeql-action/upload-sarif@v3
+        uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
         with:
           sarif_file: results_sarif.sarif
           category: checkov
