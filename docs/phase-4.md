@@ -2,7 +2,7 @@
 
 **Goal:** run the collector and the Fleet API on AWS Fargate behind a load balancer, deploy every merge to `main` automatically, and prove that a bad release rolls itself back.
 
-**Result:** both services run on Fargate (ARM, smallest size). Every merge is tested, scanned, signed, verified and rolled out with no manual steps. Two kinds of bad release were rolled back automatically, with no downtime.
+**Result:** both services run on Fargate (ARM, smallest size). Every merge is tested, scanned, signed, verified and rolled out with no manual steps. Two kinds of bad release were rolled back automatically.
 
 ---
 
@@ -37,7 +37,7 @@ flowchart LR
 
 | Decision | Why | Trade-off |
 |---|---|---|
-| **Tasks in public subnets with a public IP, no NAT gateway** | A NAT gateway costs about $35+ a month just to exist. Security groups block all inbound traffic except ALB → API, and the collector accepts nothing at all. | Tasks have a public IP that nobody can reach (proven in test d). In production I'd use a NAT gateway or VPC endpoints. |
+| **Tasks in public subnets with a public IP, no NAT gateway** | A NAT gateway costs about $35+ a month just to exist. Security groups block all inbound traffic except ALB → API, and the collector accepts nothing at all. | Tasks have a public IP, but the security group only accepts the ALB, so nobody can reach it directly (see test d). In production I'd use a NAT gateway or VPC endpoints. |
 | **ARM (Graviton), smallest Fargate size** | About 20% cheaper, and CI already builds arm64 images on a native ARM runner. | Small tasks, so autoscaling does the heavy lifting. |
 | **Separate execution and task roles, one task role per service** | ECS uses the execution role before my code runs (pull the image, write logs, fetch the secret). My code uses the task role. The API can only read the table and the collector can only write to it. | More roles to manage. |
 | **Rolling deploy with circuit breaker and alarm rollback** | Built into ECS: no CodeDeploy and no second target group. It catches two different failures: tasks that never get healthy, and tasks that run but return errors. | Not blue/green, but rollback is automatic. |
@@ -66,8 +66,40 @@ flowchart LR
 
 `/version` returns the commit SHA, so I can always see exactly which commit is live.
 
-![Deploy pipeline steps](evidence/phase-4/4-07-deploy-steps.png)
-![Live endpoints through the ALB](evidence/phase-4/4-11-alb-endpoints.png)
+The supply-chain steps from a deploy job (`gh run watch`):
+
+```text
+✓ Check the commit SHA
+✓ Install cosign
+✓ Install crane
+✓ Log in to GHCR (read only)
+✓ Find the image digest
+✓ Verify the signature (only images signed by CI on main)
+✓ Log in to AWS (deploy role)
+✓ Copy the image to ECR (same digest)
+✓ Register a new task definition revision
+✓ Roll out and wait
+```
+
+Both services running in the cluster, and the API task healthy in the target group:
+
+![ECS cluster with both services running](evidence/phase-4/bus-fleet-cluster.png)
+![Target group with a healthy API task](evidence/phase-4/bus-fleet-target_group.png)
+
+Testing through the load balancer from AWS CloudShell:
+
+```text
+$ for i in 1 2 3 4 5; do curl -s -m 5 "http://$ALB/health"; echo; done
+{"status":"ok"}
+{"status":"ok"}
+{"status":"ok"}
+{"status":"ok"}
+{"status":"ok"}
+$ curl -s "http://$ALB/version"
+{"version":"56710d6c13aa4ddec0b00efbb3892c6510750851"}
+$ curl -s "http://$ALB/buses" | head -c 200
+{"count":98,"buses":[{"vehicle_id":"GLCS-YX22_OGJ","operator":"GLCS","line":"7","lat":53.499101,"lon":-1.458863,...
+```
 
 ---
 
@@ -77,24 +109,31 @@ flowchart LR
 
 I changed the API Dockerfile so the app listened on port **8081** instead of 8080. Everything else looked normal and **CI passed**, which is the point: tests cannot catch every bad release.
 
+![The deliberately broken release passed all 12 CI checks](evidence/phase-4/rollback-test-ci-passed.png)
+
 - ECS started the new task, the ALB health check on port 8080 got no answer, and the task was replaced. After repeated failures the circuit breaker tripped.
 - ECS rolled back to task definition revision 2.
 - The Deploy (api) job failed with: `ECS rolled back to …/bus-fleet-api:2. The new version was not healthy.`
-- A loop calling `/version` every 20 seconds kept returning the old commit the whole time: **no downtime**, because old tasks only stop once new ones are healthy (minimum healthy 100%).
-- I then reverted the change. The next deploy went green and `/version` switched to the new commit without a single failed request.
+- The old task kept running throughout, because ECS only stops old tasks once new ones are healthy (minimum healthy 100%). Users stay on the working version while the bad one fails.
+- I then reverted the change, and the next deploy went green.
 
-![Failed deploy with rollback message](evidence/phase-4/4-12-rollback-deploy-failed.png)
-![ECS events showing the circuit breaker](evidence/phase-4/4-13-ecs-circuit-breaker.png)
+The failed job's annotation:
+
+```text
+ECS rolled back to arn:aws:ecs:eu-west-2:<account-id>:task-definition/bus-fleet-api:2. The new version was not healthy.
+```
+
+![ECS events showing the circuit breaker](evidence/phase-4/ecs-rollback.png)
 
 ### Test 2 – a release that runs but returns errors (alarm)
 
 I redeployed the current version and, while the deployment was running, forced the `bus-fleet-api-5xx` alarm into ALARM with `aws cloudwatch set-alarm-state`. ECS saw the alarm and rolled back in about a minute. The alarm went back to OK by itself, because there were no real errors.
 
-![ECS events showing the alarm rollback](evidence/phase-4/4-14-alarm-rollback.png)
+![ECS events showing the alarm rollback](evidence/phase-4/alarm-rollback.png)
 
 | Test | What went wrong | What caught it | Result |
 |---|---|---|---|
-| 1 | Release could not pass health checks | Deployment circuit breaker | Rolled back, no downtime |
+| 1 | Release could not pass health checks | Deployment circuit breaker | Rolled back automatically; old task kept serving |
 | 2 | Release returned errors (simulated) | CloudWatch alarm on the service | Rolled back in about 1 minute |
 
 ---
@@ -106,14 +145,40 @@ I redeployed the current version and, while the deployment was running, forced t
 | a. Least privilege | `aws iam simulate-principal-policy` on both task roles | API: Scan allowed, PutItem and DeleteTable denied. Collector: BatchWriteItem allowed, Scan denied. |
 | b. Secret never exposed | `describe-task-definition` | Only the Secrets Manager ARN is stored; the value is fetched by the execution role at start-up |
 | c. Bad input rejected | `curl` with `<script>` and `' OR 1=1` | `422`, `422`, and `200` for a normal request |
-| d. Tasks not directly reachable | `curl` to an API task's public IP on 8080 | Timed out; the same client reached the API through the ALB |
+| d. Tasks not directly reachable | API security group rule `api_from_alb`, plus `curl` to a task's public IP on 8080 | Port 8080 only accepts the ALB's security group, so a task's public IP cannot be used to skip the load balancer. (My laptop's test timed out, but my network also blocks plain HTTP, so the security group rule is the real control.) |
 | e. ALB closed again | Removed all temporary rules, then `curl` | Timed out; only CloudFront's address list remains |
 
-![Policy simulator results](evidence/phase-4/4-15-least-privilege.png)
-![Secret stored as a reference only](evidence/phase-4/4-16-secret-reference.png)
-![Input validation](evidence/phase-4/4-17-input-validation.png)
-![Task not reachable directly](evidence/phase-4/4-18-task-not-reachable.png)
-![ALB refuses traffic after clean-up](evidence/phase-4/4-19-alb-closed.png)
+![Policy simulator results](evidence/phase-4/least-privilege.png)
+
+The collector's secret, as stored in the task definition (only a reference):
+
+```text
+$ aws ecs describe-task-definition --task-definition bus-fleet-collector --query "taskDefinition.containerDefinitions[0].secrets"
+[
+    {
+        "name": "BODS_API_KEY",
+        "valueFrom": "arn:aws:secretsmanager:eu-west-2:<account-id>:secret:bus-fleet/bods-api-key-XXXXXX"
+    }
+]
+```
+
+Input validation, from CloudShell:
+
+```text
+$ curl -s -o /dev/null -w "%{http_code}\n" "http://$ALB/buses?line=%3Cscript%3E"
+422
+$ curl -s -o /dev/null -w "%{http_code}\n" "http://$ALB/buses/x%27%20OR%201=1"
+422
+$ curl -s -o /dev/null -w "%{http_code}\n" "http://$ALB/buses?line=1"
+200
+```
+
+After removing every temporary rule, from the same CloudShell that reached the API earlier:
+
+```text
+$ curl -m 5 "http://$ALB/health"
+curl: (28) Connection timed out after 5001 milliseconds
+```
 
 The WAF flood test moves to Phase 5, where WAF is created.
 
