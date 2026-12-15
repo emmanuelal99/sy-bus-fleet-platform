@@ -8,16 +8,7 @@
 
 ## What I built
 
-```mermaid
-flowchart LR
-    BODS[BODS live bus feed] -->|HTTPS, API key from Secrets Manager| C[Collector task<br/>Fargate, 1 task]
-    C -->|BatchWriteItem only| DB[(DynamoDB<br/>bus_positions)]
-    U[Client] -->|HTTP 80<br/>CloudFront only from Phase 5| ALB[Application Load Balancer]
-    ALB -->|8080, from ALB security group only| A[Fleet API tasks<br/>Fargate, 1-6 tasks]
-    A -->|Scan / GetItem only| DB
-    AS[Autoscaling<br/>CPU 60% + requests per task] -.-> A
-    AL[5xx alarm] -.->|rollback trigger| A
-```
+![Phase 4 architecture](evidence/phase-4/phase-4-architecture.png)
 
 | Part | Terraform file | What it does |
 |---|---|---|
